@@ -47,16 +47,20 @@ SCHEMA_CONSTRAINTS: dict[str, tuple[str, str]] = {
     "REQUIRES_TECHNIQUE": ("Recipe", "Technique"),
 }
 
+RELATIONSHIP_PREDICATES = frozenset(SCHEMA_CONSTRAINTS)
+
 
 def _labels_of(driver, node_id: str) -> list[str]:
     """Course-provided helper. Return the non-:Entity labels of the node
     with the given id, or [] if the node does not exist. Uses
     parameterized Cypher (never f-string interpolation)."""
+    query = """
+    MATCH (n:Entity {id: $node_id})
+    RETURN [label IN labels(n) WHERE label <> 'Entity'] AS labels
+    LIMIT 1
+    """
     with driver.session() as session:
-        result = session.run(
-            "MATCH (n:Entity {id: $id}) RETURN [l IN labels(n) WHERE l <> 'Entity'] AS labels",
-            id=node_id,
-        )
+        result = session.run(query, node_id=node_id)
         row = result.single()
         return list(row["labels"]) if row else []
 
@@ -95,47 +99,102 @@ def verify_claim(driver, claim: tuple[str, str, str]) -> Verdict:
     """
     subject_id, predicate, object_id = claim
 
-    # TODO — Stage 1: direct existence check.
-    #
-    # For the "type" predicate, this is the reflexive case (subject_id ==
-    # object_id), or equivalently a depth-0 SUBCLASS_OF traversal.
-    # For relationship predicates (USES_INGREDIENT, OF_CUISINE,
-    # BY_AUTHOR, REQUIRES_TECHNIQUE), this is a MATCH on the directed
-    # edge between the two :Entity nodes with the matching ids.
-    # If the edge exists, return:
-    #   Verdict("supported", [(subject_id, object_id)], 1.0)
+    # Stage order is load-bearing: the first true condition returns before
+    # weaker or later checks can reinterpret the same claim.
+    if predicate == "type":
+        if subject_id == object_id:
+            query = """
+            MATCH (h:Entity {id: $subject_id})
+            RETURN h.id AS h
+            LIMIT 1
+            """
+            with driver.session() as session:
+                row = session.run(query, subject_id=subject_id).single()
 
-    # TODO — Stage 2: hierarchical entailment via [:SUBCLASS_OF*0..].
-    #
-    # Only relevant for the "type" predicate (the SUBCLASS_OF hierarchy
-    # encodes is-a relations; recipe-level edges do not have a hierarchy
-    # in this fixture). If the subject reaches the object along a path
-    # of one or more SUBCLASS_OF hops, the claim is entailed (not
-    # directly asserted but logically implied). Build the evidence path
-    # from the actual node ids visited in the chain. Return:
-    #   Verdict("entailed", [tuple_of_ids_along_chain], 0.7)
-    #
-    # Note: Stage 1 already covered the depth-0 case. Stage 2 must look
-    # for depth >= 1, so the entailed-only label is distinguishable from
-    # supported.
+            if row is not None:
+                return Verdict(
+                    verdict="supported",
+                    evidence_paths=[(subject_id, object_id)],
+                    confidence=1.0,
+                )
 
-    # TODO — Stage 3: domain/range violation detection.
-    #
-    # Look up `predicate` in SCHEMA_CONSTRAINTS. If present, fetch the
-    # actual labels of the subject and object nodes (you may use the
-    # course-provided `_labels_of` helper). If either side's label does
-    # NOT match the expected label, the claim is structurally impossible
-    # — return:
-    #   Verdict("contradicted", [(subject_id, object_id)], 0.8)
-    #
-    # If the predicate is not in SCHEMA_CONSTRAINTS (e.g., "type"), skip
-    # this stage and proceed to Stage 4.
+    # Relationship predicates
+    elif predicate in RELATIONSHIP_PREDICATES:
+        # The relationship type cannot be parameterized in Cypher.
+        # This is safe only because predicate was validated against the allowlist.
+        query = (
+            "MATCH (h:Entity {id: $subject_id})"
+            "-[:" + predicate + "]->"
+            "(t:Entity {id: $object_id}) "
+            "RETURN h.id AS h, t.id AS t "
+            "LIMIT 1"
+        )
 
-    # TODO — Stage 4: abstain. None of the prior stages fired.
-    #
-    #   return Verdict("unsupported", [], 0.5)
+        with driver.session() as session:
+            row = session.run(
+                query,
+                subject_id=subject_id,
+                object_id=object_id,
+            ).single()
 
-    raise NotImplementedError(
-        "verify_claim is not yet implemented — see the cascade docstring "
-        "and Stretch Tue page."
+        if row is not None:
+            return Verdict(
+                verdict="supported",
+                evidence_paths=[(subject_id, object_id)],
+                confidence=1.0,
+            )
+
+    # -----------------------------
+    # Stage 2 — Hierarchical entailment
+    # -----------------------------
+
+    if predicate == "type":
+        query = """
+        MATCH path = (h:Entity {id: $subject_id})-[:SUBCLASS_OF*1..]->(t:Entity {id: $object_id})
+        RETURN [n IN nodes(path) | n.id] AS chain
+        LIMIT 1
+        """
+
+        with driver.session() as session:
+            row = session.run(
+                query,
+                subject_id=subject_id,
+                object_id=object_id,
+            ).single()
+
+        if row is not None:
+            return Verdict(
+                verdict="entailed",
+                evidence_paths=[tuple(row["chain"])],
+                confidence=0.7,
+            )
+
+    # -----------------------------
+    # Stage 3 — Domain/range contradiction
+    # -----------------------------
+
+    if predicate in SCHEMA_CONSTRAINTS:
+        expected_source_label, expected_target_label = SCHEMA_CONSTRAINTS[predicate]
+
+        subject_labels = _labels_of(driver, subject_id)
+        object_labels = _labels_of(driver, object_id)
+
+        if (
+            expected_source_label not in subject_labels
+            or expected_target_label not in object_labels
+        ):
+            return Verdict(
+                verdict="contradicted",
+                evidence_paths=[(subject_id, object_id)],
+                confidence=0.8,
+            )
+
+    # -----------------------------
+    # Stage 4 — Abstain
+    # -----------------------------
+
+    return Verdict(
+        verdict="unsupported",
+        evidence_paths=[],
+        confidence=0.5,
     )
