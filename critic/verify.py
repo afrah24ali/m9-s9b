@@ -47,6 +47,8 @@ SCHEMA_CONSTRAINTS: dict[str, tuple[str, str]] = {
     "REQUIRES_TECHNIQUE": ("Recipe", "Technique"),
 }
 
+RELATIONSHIP_PREDICATES = frozenset(SCHEMA_CONSTRAINTS)
+
 
 def _labels_of(driver, node_id: str) -> list[str]:
     """Course-provided helper. Return the non-:Entity labels of the node
@@ -58,10 +60,7 @@ def _labels_of(driver, node_id: str) -> list[str]:
     LIMIT 1
     """
     with driver.session() as session:
-        result = session.run(
-            "MATCH (n:Entity {id: $id}) RETURN [l IN labels(n) WHERE l <> 'Entity'] AS labels",
-            id=node_id,
-        )
+        result = session.run(query, node_id=node_id)
         row = result.single()
         return list(row["labels"]) if row else []
 
@@ -100,31 +99,29 @@ def verify_claim(driver, claim: tuple[str, str, str]) -> Verdict:
     """
     subject_id, predicate, object_id = claim
 
+    # Stage order is load-bearing: the first true condition returns before
+    # weaker or later checks can reinterpret the same claim.
     if predicate == "type":
-        query = """
-        MATCH (h:Entity {id: $subject_id})
-        WHERE h.id = $object_id
-        RETURN h.id AS h, h.id AS t
-        LIMIT 1
-        """
-        with driver.session() as session:
-            row = session.run(
-                query,
-                subject_id=subject_id,
-                object_id=object_id,
-            ).single()
+        if subject_id == object_id:
+            query = """
+            MATCH (h:Entity {id: $subject_id})
+            RETURN h.id AS h
+            LIMIT 1
+            """
+            with driver.session() as session:
+                row = session.run(query, subject_id=subject_id).single()
 
-        if row is not None:
-            return Verdict(
-                verdict="supported",
-                evidence_paths=[(subject_id, object_id)],
-                confidence=1.0,
-            )
+            if row is not None:
+                return Verdict(
+                    verdict="supported",
+                    evidence_paths=[(subject_id, object_id)],
+                    confidence=1.0,
+                )
 
     # Relationship predicates
-    elif predicate in SCHEMA_CONSTRAINTS:
+    elif predicate in RELATIONSHIP_PREDICATES:
         # The relationship type cannot be parameterized in Cypher.
-        # This is safe only because predicate was validated above.
+        # This is safe only because predicate was validated against the allowlist.
         query = (
             "MATCH (h:Entity {id: $subject_id})"
             "-[:" + predicate + "]->"
